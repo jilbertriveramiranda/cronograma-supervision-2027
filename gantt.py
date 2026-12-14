@@ -149,7 +149,7 @@ st.markdown(
 
 DEFAULT_EXCEL_PATH = "v3_cronograma-aprobacion-plan-supervision-2026-2027.xlsx"
 GOOGLE_SHEET_ID = "1hIXlonmUm0xOGBUY7M-lLGH9SuS9WshBwFU4TfM2pKc"
-GOOGLE_WORKSHEET_NAME = "Avances"
+GOOGLE_WORKSHEET_NAME = "Avances_Gantt"
 GOOGLE_SHEET_HEADERS = ["Codigo", "Avance", "Estado"]
 
 MESES_ES = {

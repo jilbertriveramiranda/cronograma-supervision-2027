@@ -38,6 +38,6 @@ auth_provider_x509_cert_url = "https://www.googleapis.com/oauth2/v1/certs"
 client_x509_cert_url = "..."
 ```
 
-La app crea una pestaña `Avances` en la hoja configurada y guarda allí `Codigo`, `Avance` y `Estado`. No subas las credenciales al repositorio ni las compartas por chat.
+La app crea una pestaña `Avances_Gantt` en la hoja configurada y guarda allí `Codigo`, `Avance` y `Estado`. No subas las credenciales al repositorio ni las compartas por chat.
 
 Los visores deben recargar la página para consultar los últimos cambios guardados.
