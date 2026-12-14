@@ -240,16 +240,22 @@ def obtener_hoja_avances() -> gspread.Worksheet:
         )
 
     values = worksheet.get_all_values()
-    if not values:
+    has_data = any(cell.strip() for row in values for cell in row)
+    headers = [
+        cell.strip()
+        for cell in values[0][:len(GOOGLE_SHEET_HEADERS)]
+    ] if values else []
+    if not has_data:
         worksheet.update(
             values=[GOOGLE_SHEET_HEADERS],
             range_name="A1",
             value_input_option="RAW",
         )
-    elif values[0][:len(GOOGLE_SHEET_HEADERS)] != GOOGLE_SHEET_HEADERS:
+    elif headers != GOOGLE_SHEET_HEADERS:
         raise ValueError(
             f"La pestaña '{GOOGLE_WORKSHEET_NAME}' debe comenzar con "
-            f"las columnas: {', '.join(GOOGLE_SHEET_HEADERS)}."
+            f"las columnas: {', '.join(GOOGLE_SHEET_HEADERS)}. "
+            f"Encabezados encontrados: {headers}."
         )
     return worksheet
 
