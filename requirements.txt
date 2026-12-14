@@ -2,3 +2,4 @@ streamlit>=1.57
 pandas
 plotly
 openpyxl
+gspread>=6,<7

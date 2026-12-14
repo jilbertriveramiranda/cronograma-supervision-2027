@@ -1,10 +1,12 @@
 from datetime import date, timedelta
 from io import BytesIO
-import json
 import os
+import gspread
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+from gspread.exceptions import WorksheetNotFound
+from streamlit.errors import StreamlitSecretNotFoundError
 
 # ---------------------------------------------------------------------------
 # CONFIGURACIÓN DE PÁGINA Y TEMA CLARO EJECUTIVO (FONDO BLANCO)
@@ -146,7 +148,9 @@ st.markdown(
 )
 
 DEFAULT_EXCEL_PATH = "v3_cronograma-aprobacion-plan-supervision-2026-2027.xlsx"
-STATE_JSON_PATH = "estado_cronograma_2027.json"
+GOOGLE_SHEET_ID = "1lNK0nDPO2b0D5sXgdTKU1Np8XhNZisCFsnoqh8H6wqo"
+GOOGLE_WORKSHEET_NAME = "Avances"
+GOOGLE_SHEET_HEADERS = ["Codigo", "Avance", "Estado"]
 
 MESES_ES = {
     1: "Ene", 2: "Feb", 3: "Mar", 4: "Abr", 5: "May", 6: "Jun",
@@ -207,35 +211,128 @@ def es_modo_admin() -> bool:
     return False
 
 
+def google_sheets_configurada() -> bool:
+    try:
+        return "gcp_service_account" in st.secrets
+    except StreamlitSecretNotFoundError:
+        return False
+
+
+@st.cache_resource
+def obtener_hoja_avances() -> gspread.Worksheet:
+    if not google_sheets_configurada():
+        raise RuntimeError(
+            "Google Sheets no está configurado. Agrega la cuenta de servicio "
+            "en los secretos de Streamlit Cloud."
+        )
+
+    client = gspread.service_account_from_dict(
+        dict(st.secrets["gcp_service_account"])
+    )
+    spreadsheet = client.open_by_key(GOOGLE_SHEET_ID)
+    try:
+        worksheet = spreadsheet.worksheet(GOOGLE_WORKSHEET_NAME)
+    except WorksheetNotFound:
+        worksheet = spreadsheet.add_worksheet(
+            title=GOOGLE_WORKSHEET_NAME,
+            rows=100,
+            cols=len(GOOGLE_SHEET_HEADERS),
+        )
+
+    values = worksheet.get_all_values()
+    if not values:
+        worksheet.update(
+            values=[GOOGLE_SHEET_HEADERS],
+            range_name="A1",
+            value_input_option="RAW",
+        )
+    elif values[0][:len(GOOGLE_SHEET_HEADERS)] != GOOGLE_SHEET_HEADERS:
+        raise ValueError(
+            f"La pestaña '{GOOGLE_WORKSHEET_NAME}' debe comenzar con "
+            f"las columnas: {', '.join(GOOGLE_SHEET_HEADERS)}."
+        )
+    return worksheet
+
+
 def guardar_estado_persistente(df: pd.DataFrame) -> None:
-    registros = [
-        {
-            "Codigo": r["Codigo"],
-            "Avance": int(r["Avance"]),
-            "Estado": str(r["Estado"]),
-        }
-        for _, r in df.iterrows()
-    ]
-    with open(STATE_JSON_PATH, "w", encoding="utf-8") as f:
-        json.dump(registros, f, ensure_ascii=False, indent=2)
+    worksheet = obtener_hoja_avances()
+    values = worksheet.get_all_values()
+    existing_rows = {}
+    for row_number, row in enumerate(values[1:], start=2):
+        if row and row[0].strip():
+            if row[0] in existing_rows:
+                raise ValueError(f"El código '{row[0]}' está duplicado en Google Sheets.")
+            existing_rows[row[0]] = row_number
+
+    updates = []
+    new_rows = []
+    seen_codes = set()
+    for _, row in df.iterrows():
+        codigo = str(row["Codigo"]).strip()
+        if not codigo:
+            raise ValueError("No se puede guardar una actividad sin código.")
+        if codigo in seen_codes:
+            raise ValueError(f"El código '{codigo}' está duplicado en el cronograma.")
+        seen_codes.add(codigo)
+        values = [[codigo, int(row["Avance"]), str(row["Estado"])]]
+        if codigo in existing_rows:
+            row_number = existing_rows[codigo]
+            updates.append(
+                {
+                    "range": f"A{row_number}:C{row_number}",
+                    "values": values,
+                }
+            )
+        else:
+            new_rows.extend(values)
+
+    if updates:
+        worksheet.batch_update(updates, value_input_option="RAW")
+    if new_rows:
+        worksheet.append_rows(new_rows, value_input_option="RAW")
 
 
 def aplicar_estado_persistente(df: pd.DataFrame) -> pd.DataFrame:
-    if not os.path.exists(STATE_JSON_PATH):
+    if not google_sheets_configurada():
+        st.warning(
+            "La conexión con Google Sheets aún no está configurada. "
+            "Se muestran los datos iniciales y los cambios no se podrán guardar."
+        )
         return df
-    try:
-        with open(STATE_JSON_PATH, "r", encoding="utf-8") as f:
-            registros = json.load(f)
-        mapa = {item["Codigo"]: item for item in registros}
-        df_out = df.copy()
-        for idx, r in df_out.iterrows():
-            cod = r["Codigo"]
-            if cod in mapa:
-                df_out.loc[idx, "Avance"] = int(mapa[cod].get("Avance", r["Avance"]))
-                df_out.loc[idx, "Estado"] = str(mapa[cod].get("Estado", r["Estado"]))
-        return df_out
-    except Exception:
-        return df
+
+    worksheet = obtener_hoja_avances()
+    records = worksheet.get_all_records()
+    estado_por_codigo = {}
+    estados_validos = {"Pendiente", "En Proceso", "Observado", "Completado", "Aprobado"}
+    for record in records:
+        codigo = str(record.get("Codigo", "")).strip()
+        if not codigo:
+            continue
+        if codigo in estado_por_codigo:
+            raise ValueError(f"El código '{codigo}' está duplicado en Google Sheets.")
+
+        try:
+            avance_num = float(record.get("Avance", 0))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"El avance de '{codigo}' no es un número válido.") from exc
+        if not avance_num.is_integer() or not 0 <= avance_num <= 100:
+            raise ValueError(f"El avance de '{codigo}' debe ser un entero entre 0 y 100.")
+
+        estado = str(record.get("Estado", "")).strip()
+        if estado not in estados_validos:
+            raise ValueError(f"El estado de '{codigo}' no es válido: '{estado}'.")
+        estado_por_codigo[codigo] = {
+            "Avance": int(avance_num),
+            "Estado": estado,
+        }
+
+    df_out = df.copy()
+    for idx, row in df_out.iterrows():
+        estado = estado_por_codigo.get(str(row["Codigo"]))
+        if estado is not None:
+            df_out.loc[idx, "Avance"] = estado["Avance"]
+            df_out.loc[idx, "Estado"] = estado["Estado"]
+    return df_out
 
 
 @st.cache_data(show_spinner=False)
@@ -584,7 +681,7 @@ with tab_tabla:
             key="editor_cronograma_admin",
         )
     else:
-        st.info("Vista de solo lectura. Los cambios realizados por el administrador se reflejan aquí.")
+        st.info("Vista de solo lectura. Recarga la página para ver los últimos cambios guardados.")
         st.dataframe(
             tabla_vista,
             use_container_width=True,
@@ -615,10 +712,13 @@ with tab_tabla:
                     .clip(0, 100)
                     .astype(int)
                 )
-                st.session_state.df_cronograma = df_actualizado
-                guardar_estado_persistente(df_actualizado)
-                st.success("Avances guardados y publicados para los visores.")
-                st.rerun()
+                if not google_sheets_configurada():
+                    st.error("Configura Google Sheets en los secretos de Streamlit antes de guardar.")
+                else:
+                    guardar_estado_persistente(df_actualizado)
+                    st.session_state.df_cronograma = df_actualizado
+                    st.success("Avances guardados en Google Sheets. Los visores deben recargar la página.")
+                    st.rerun()
     else:
         col_dl2 = st.columns([1.3])[0]
 
@@ -648,11 +748,14 @@ with tab_tabla:
                 type=["xlsx"],
             )
             if uploaded_file is not None and uploaded_file.getvalue() != st.session_state.uploaded_bytes:
-                st.session_state.uploaded_bytes = uploaded_file.getvalue()
-                nuevos_acts, _, _ = cargar_datos_excel(st.session_state.uploaded_bytes)
-                st.session_state.df_cronograma = nuevos_acts.copy()
-                guardar_estado_persistente(nuevos_acts.copy())
-                st.rerun()
+                if not google_sheets_configurada():
+                    st.error("Configura Google Sheets en los secretos de Streamlit antes de cargar un Excel.")
+                else:
+                    st.session_state.uploaded_bytes = uploaded_file.getvalue()
+                    nuevos_acts, _, _ = cargar_datos_excel(st.session_state.uploaded_bytes)
+                    guardar_estado_persistente(nuevos_acts.copy())
+                    st.session_state.df_cronograma = nuevos_acts.copy()
+                    st.rerun()
 
         with ctrl_c2:
             st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
@@ -707,10 +810,15 @@ with tab_gantt:
         with g_c4:
             st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
             if st.button("✅ Aplicar avance", type="primary", use_container_width=True, key="btn_aplicar_gantt"):
-                st.session_state.df_cronograma.loc[idx_act, "Avance"] = nuevo_avance
-                st.session_state.df_cronograma.loc[idx_act, "Estado"] = nuevo_estado
-                guardar_estado_persistente(st.session_state.df_cronograma)
-                st.rerun()
+                if not google_sheets_configurada():
+                    st.error("Configura Google Sheets en los secretos de Streamlit antes de guardar.")
+                else:
+                    df_actualizado = st.session_state.df_cronograma.copy()
+                    df_actualizado.loc[idx_act, "Avance"] = nuevo_avance
+                    df_actualizado.loc[idx_act, "Estado"] = nuevo_estado
+                    guardar_estado_persistente(df_actualizado)
+                    st.session_state.df_cronograma = df_actualizado
+                    st.rerun()
 
 with tab_resumen:
     c_left, c_right = st.columns([1.35, 1])
